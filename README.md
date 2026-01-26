@@ -11,7 +11,7 @@ ebb touch <file...>    (to)
 Update the specified file(s) in current repository.
 If the repository does not exist, prompts for a repository name.
 If the file is not backed up yet, the file is added to the repository.
-if the file is in the repository but not synced yet, the command syncs the file from backup.
+If the file is in the repository but not synced yet, the command syncs the file from backup.
 
 When the argument is a directory, this command only affects files which are already backed up.
 
@@ -165,7 +165,9 @@ Display the branches which can be updated and their relations.
 ebb clone <url>
 ```
 
-Clone a repository from a source location
+Clone a repository from a source location.
+
+If a repository with the same name already exists, prompts to rename the cloned repository. 
 
 *
 
@@ -173,7 +175,9 @@ Clone a repository from a source location
 ebb clone . <url>
 ```
 
-Clone the local repository to a target location
+Clone the local repository to a target location. All backed up files are uploaded to the location.
+
+If a repository with the same name already exists at the target location, prompts for a new remote name before cloning.
 
 *
 
@@ -266,10 +270,10 @@ The `ebb log` command is used to display a history of changes for specific paths
 *
 
 ```
---from <branch@change>    (-f)
+--from <repo:branch@change>    (-f)
 ```
 
-Select the source branch and/or change.
+Select the repository and/or source branch and/or change.
 If the change is not from the selected branch, takes the branch state from when it was made.
 
 *
