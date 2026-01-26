@@ -11,6 +11,7 @@ ebb touch <file...>    (to)
 Update the specified file(s) in current repository.
 If the repository does not exist, prompts for a repository name.
 If the file is not backed up yet, the file is added to the repository.
+if the file is in the repository but not synced yet, the command syncs the file from backup.
 
 When the argument is a directory, this command only affects files which are already backed up.
 
@@ -183,7 +184,7 @@ ebb push    (ph)
 Push the latest changes in current branch to the repositories related by cloning.
 If the local repository is not up to date with the remote repository, prompts to pull and merge changes.
 
-The command also accepts a remote repository location as argument.
+The command also accepts a remote repository location and a list of local file or directory paths as argument.
 
 *
 
@@ -191,8 +192,10 @@ The command also accepts a remote repository location as argument.
 ebb pull    (pl)
 ```
 
-Pull all the latest changes from the repositories related by cloning.
-The command also accepts a remote repository location as argument.
+Pull the latest changes from the repositories related by cloning.
+The command also accepts a remote repository location and a list of remote file or directory paths as argument.
+
+If the remote branch is different from current branch, prompts to switch branch. 
 
 
 ## Flags
@@ -279,6 +282,8 @@ If used with update, synchronise all the files with the latest revision in the b
 
 When merging, do not end current branch and just synchronise it with the parent branch.
 The current branch does not switch. The parent branch is not updated.
+
+When cloning a repository the remote files are copied locally.
 
 When pulling remote changes they are merged into current branch. If the merge generates conflicts, prompt to resolve them.
 
