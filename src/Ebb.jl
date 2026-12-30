@@ -9,7 +9,8 @@ export main
 
 const FORMAT_VERSION = 1
 const VERSION = "0.1.0"
-const GENESIS = repeat("0", 64)
+# Empty string: genesis / "no parent" must never look like a SHA-256 hash.
+const GENESIS = ""
 const DEFAULT_BRANCH = "main"
 
 struct EbbError <: Exception
@@ -189,13 +190,24 @@ timestamp_now() = Dates.format(Dates.unix2datetime(time()), dateformat"yyyy-mm-d
 
 new_id() = bytes2hex(rand(UInt8, 16))
 
+# Atomic against readers under a single writer: a unique same-directory
+# temporary file avoids fixed-name collisions between concurrent writers,
+# and one rename publishes the finished file. Transaction-level isolation
+# between concurrent commands requires locking (not part of the MVP).
 function atomic_write(path::AbstractString, produce::Function)
-    mkpath(dirname(path))
-    tmp = path * ".tmp"
-    open(tmp, "w") do io
+    dir = dirname(path)
+    mkpath(dir)
+    tmp, io = mktemp(dir)
+    ok = false
+    try
         produce(io)
+        close(io)
+        mv(tmp, path, force = true)
+        ok = true
+    finally
+        isopen(io) && close(io)
+        !ok && rm(tmp; force = true)
     end
-    mv(tmp, path, force = true)
     return path
 end
 
@@ -208,9 +220,18 @@ end
 
 getstr(d, key, default = "") = haskey(d, key) ? String(d[key]) : default
 
+# Base.Filesystem.path_separator is "/" on Unix and "\\" on Windows (not
+# exported, hence qualified). Guard the drive root so "C:\\" is not reduced
+# to "C:".
+const PATH_SEP = Base.Filesystem.path_separator
+
 function absnorm(p, base = pwd())
     r = normpath(isabspath(p) ? p : joinpath(base, p))
-    return length(r) > 1 ? rstrip(r, '/') : r
+    drive, rest = splitdrive(r)
+    if length(rest) > length(PATH_SEP) && endswith(rest, PATH_SEP)
+        return drive * rstrip(rest, first(PATH_SEP))
+    end
+    return r
 end
 
 function rel_or_error(path, root)
@@ -389,7 +410,7 @@ end
 entries_map(entries) = Dict(e.path => e for e in entries)
 
 function snapshot_of(repo::Repo, hash)
-    (hash == GENESIS || hash == "") && return Entry[]
+    hash == GENESIS && return Entry[]
     path = store_path(repo, "changes", hash * ".toml")
     isfile(path) || throw(EbbError("Backed-up history is damaged: change $hash is missing."))
     d = read_toml_file(path)
@@ -397,7 +418,7 @@ function snapshot_of(repo::Repo, hash)
 end
 
 function parent_of(repo::Repo, hash)
-    (hash == GENESIS || hash == "") && return GENESIS
+    hash == GENESIS && return GENESIS
     path = store_path(repo, "changes", hash * ".toml")
     isfile(path) || throw(EbbError("Backed-up history is damaged: change $hash is missing."))
     return getstr(read_toml_file(path), "parent", GENESIS)
@@ -407,7 +428,7 @@ function chain_from(repo::Repo, hash)
     # Newest-first list from `hash` back to genesis (exclusive).
     out = String[]
     h = hash
-    while h != GENESIS && h != ""
+    while h != GENESIS
         push!(out, h)
         h = parent_of(repo, h)
     end
@@ -417,7 +438,7 @@ end
 function step_back(repo::Repo, hash, steps)
     h = hash
     for _ in 1:steps
-        (h == GENESIS || h == "") &&
+        h == GENESIS &&
             throw(EbbError("There are not that many changes in the history."))
         h = parent_of(repo, h)
     end
@@ -460,7 +481,7 @@ end
 
 function change_hash(parent, entries)
     ctx = SHA2_256_CTX()
-    lp_update!(ctx, (parent == "" ? GENESIS : parent))
+    lp_update!(ctx, parent)
     for e in sort(entries, by = x -> x.path)
         lp_update!(ctx, e.path)
         lp_update!(ctx, e.hash)
@@ -550,16 +571,36 @@ end
 function write_blob(repo::Repo, entry, source_abs)
     dest = blob_path(repo, entry.hash)
     isfile(find_blob(repo, entry.hash)) && return nothing
-    mkpath(dirname(dest))
-    tmp = dest * ".tmp"
-    if entry.kind == "symlink"
-        open(tmp, "w") do io
+    dir = dirname(dest)
+    mkpath(dir)
+    tmp, io = mktemp(dir)
+    ok = false
+    try
+        if entry.kind == "symlink"
             write(io, entry.target)
+        else
+            open(source_abs) do src
+                buf = Vector{UInt8}(undef, 65536)
+                while !eof(src)
+                    n = readbytes!(src, buf)
+                    n == 0 && break
+                    write(io, view(buf, 1:n))
+                end
+            end
         end
-    else
-        cp(source_abs, tmp, force = true)
+        close(io)
+        # Write-once blob: if another writer published the same hash first,
+        # keep their identical file rather than forcing a replace.
+        isfile(dest) || try
+            mv(tmp, dest)
+        catch
+            isfile(dest) || rethrow()
+        end
+        ok = true
+    finally
+        isopen(io) && close(io)
+        !ok && rm(tmp; force = true)
     end
-    mv(tmp, dest, force = true)
     return nothing
 end
 
@@ -610,7 +651,7 @@ function resolve_path_entry(repo::Repo, rel, opts::Opts)
     else
         count = 0
         h = start_hash
-        while h != GENESIS && h != ""
+        while h != GENESIS
             if rel in touched_of(repo, h)
                 count += 1
                 count == n && return get(entries_map(snapshot_of(repo, h)), rel, nothing)
@@ -885,21 +926,21 @@ end
 
 function disk_label(root)
     try
+        if Sys.islinux()
+            # findmnt -no LABEL emits the bare label with no heading marker.
+            out = read(pipeline(`findmnt -no LABEL $root`; stderr = devnull), String)
+            lines = [strip(l) for l in split(out, '\n') if !isempty(strip(l))]
+            return isempty(lines) ? "" : lines[1]
+        end
         out = if Sys.isapple()
             read(pipeline(`diskutil info $root`; stderr = devnull), String)
-        elseif Sys.islinux()
-            try
-                read(pipeline(`findmnt -no LABEL $root`; stderr = devnull), String)
-            catch
-                ""
-            end
         elseif Sys.iswindows()
             read(pipeline(`vol $root`; stderr = devnull), String)
         else
             ""
         end
         for line in split(out, '\n')
-            for marker in ("Volume Name:", "Volume in drive", "LABEL:")
+            for marker in ("Volume Name:", "Volume in drive")
                 if occursin(marker, line)
                     label = strip(split(line, "is", limit = 2)[end])
                     label = strip(label, ':')
@@ -1318,12 +1359,17 @@ function cmd_restore(opts, in_io, out_io, err_io)
             symlink(target.target, abs_path)
         else
             bpath = find_blob(repo, target.hash)
-            tmp = abs_path * ".ebb-tmp"
-            cp(bpath, tmp, force = true)
-            if islink(abs_path)
-                rm(abs_path, force = true)
+            tmp, io = mktemp(dirname(abs_path))
+            close(io)
+            try
+                cp(bpath, tmp, force = true)
+                if islink(abs_path)
+                    rm(abs_path, force = true)
+                end
+                mv(tmp, abs_path, force = true)
+            finally
+                rm(tmp; force = true)
             end
-            mv(tmp, abs_path, force = true)
             if Sys.isunix()
                 try
                     chmod(abs_path, target.executable ? 0o755 : 0o644)
@@ -1419,7 +1465,7 @@ function cmd_edit(opts, in_io, out_io, err_io)
         end
         depth = start_depth
         h = start_hash
-        while h != GENESIS && h != ""
+        while h != GENESIS
             d = read_toml_file(store_path(repo, "changes", h * ".toml"))
             occursin(regex, getstr(d, "description")) && push!(targets, (depth, h))
             h = parent_of(repo, h)
@@ -1554,7 +1600,7 @@ function cmd_log(opts, in_io, out_io, err_io)
     matches = Tuple{Int,String,String,String,String,Vector{String}}[]
     depth = start_depth
     h = start_hash
-    while h != GENESIS && h != ""
+    while h != GENESIS
         touched = touched_of(repo, h)
         if any(matches_target, touched)
             d = read_toml_file(store_path(repo, "changes", h * ".toml"))

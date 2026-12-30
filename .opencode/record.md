@@ -196,6 +196,28 @@
   the new layout.
 - The user then chose: record this pass and build this increment now.
 
+### Intended — seventh `@think` pass (code robustness review)
+
+- The user looked at the code and criticised four points: `GENESIS = repeat("0", 64)`
+  is a plausible SHA-256 value (suggested empty or `"*"`); literal `"/"` path
+  separators raise portability doubts; `atomic_write` is not atomic against
+  concurrent executions because its temp name is fixed, so a separate temp
+  location with a deterministic name does not help; `disk_label` is not
+  locale-aware, to be improved later.
+- My views: agree genesis should not look like a hash (the code already
+  tolerates `""` as a second spelling, so collapse to one); the `/` literals
+  operate on canonical `/`-normalised stored paths as mandated by FORMAT.md
+  and are intentional, while real portability gaps are Windows rename
+  semantics, symlinks/chmod and `absnorm`; the atomicity complaint is valid
+  at file level (unique same-directory temp names fix it), while
+  transaction-level locking remains out of scope under the single-user
+  assumption; `disk_label` locale scraping is deferrable, and its Linux
+  `findmnt -no LABEL` branch has a bare-label bug (no marker matches).
+- Choices made by the user: genesis sentinel is the empty string `""`;
+  unique temp names only (no locking); keep `/`-separated stored paths;
+  build these fixes plus the Linux bare-label fix in this pass.
+- Recording: the user agreed to hand off to the `record` skill.
+
 ## Think
 
 Verdict: almost nothing executable in the Ollama-generated skeleton is
@@ -576,6 +598,30 @@ in FORMAT.md.
 Readiness: all points decided and adopted; the user chose to build
 this increment immediately after recording.
 
+### Think — seventh pass (robustness views, adopted)
+
+Genesis sentinel becomes the empty string `""` (no 64-zero hash-shaped
+marker anywhere, including the canonical hash input: genesis parent is a
+zero-length field). The previously tolerated `""` spellings are now the
+single canonical form, removing dual-sentinel checks and the `parent == "" ?
+GENESIS : parent` conversion; this is a format-v1 change with no released
+repositories to migrate, invalidating earlier change hashes. Stored `/`
+separators are kept: all five literal `/` operations act on canonical
+`/`-normalised relative paths per FORMAT.md, while filesystem paths use
+`joinpath`; Windows rename, symlink/chmod and `absnorm` remain known
+portability gaps outside this pass. `atomic_write`, `write_blob` and restore
+now use unique same-directory temporary files (`mktemp(dirname(path))`) with
+cleanup on error; blob writes avoid forcing over a winning concurrent write
+of identical content. This gives single-writer reader-atomicity and removes
+predictable temp-name collisions, but not transaction-level isolation
+(single sequential user remains assumed). `disk_label` locale-aware
+improvement is deferred; the Linux branch's bare-label bug (`findmnt -no
+LABEL` output has no marker prefix) is fixed now. FORMAT.md and pinning
+tests are updated accordingly.
+
+Readiness: all decisions made; the user chose to build these fixes plus the
+Linux bare-label fix immediately after recording.
+
 ## Look
 
 ### Look — MVP build verification
@@ -688,3 +734,20 @@ multiline current description awkwardly inside the bracket; blank lines
 inside a displayed message are visually indistinguishable from block
 separators. The user chose to record this look and then build fixes for
 those three minor issues.
+
+### Look — seventh-pass robustness fixes + `absnorm` constant
+
+Built and verified: `GENESIS = ""` throughout storage and canonical hash
+input (no 64-zero hash-shaped sentinel), unique same-directory `mktemp`
+temporaries with error cleanup in `atomic_write`/`write_blob`/restore and
+non-forcing blob publish (no locking), `absnorm` using
+`Base.Filesystem.path_separator` with `splitdrive` root guarding, Linux
+`disk_label` reading bare `findmnt -no LABEL` output, FORMAT.md updates
+and pinning tests. Verification: 177/177 tests plus a `bin/ebb` smoke run.
+Verdict: matches, with one minor unintended side effect noted — `mktemp`
+gives newly written `.ebb` metadata and blobs mode `0600` instead of the
+previous umask-default `0644` (restored working files are unaffected
+because `cmd_restore` explicitly chmods them). The Linux `disk_label`
+branch was verified via a `Sys.islinux()`-guarded stub test, not natively
+on macOS. The user chose to record this look and then stop; the
+permission side effect was not fixed in this pass.

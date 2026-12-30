@@ -467,4 +467,74 @@ printf 'Editor batch %s\n' "$n" > "$1"
         @test occursin("Editor batch 1", out)
         @test occursin("Backup: a.txt", out)
     end
+
+    # Genesis is the empty string, never a 64-zero hash-shaped value.
+    mktempdir() do dir
+        run_ebb(dir, ["--auto", "touch", "."])
+        head = TOML.parsefile(joinpath(dir, ".ebb", "branches", "main", "head.toml"))
+        @test head["head"] == ""
+        @test head["depth"] == 0
+        @test TOML.parsefile(joinpath(dir, ".ebb", "current.toml"))["head"] == ""
+        @test TOML.parsefile(joinpath(dir, ".ebb", "path-index.toml"))["stamp"] == ""
+        @test isempty(readdir(joinpath(dir, ".ebb", "changes")))
+
+        write(joinpath(dir, "a.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "a.txt"])
+        changes = readdir(joinpath(dir, ".ebb", "changes"))
+        manifests = filter(f -> endswith(f, ".toml") && !endswith(f, ".touched.toml"), changes)
+        @test length(manifests) == 1
+        d = TOML.parsefile(joinpath(dir, ".ebb", "changes", manifests[1]))
+        @test d["parent"] == ""
+        @test manifests[1] == d["hash"] * ".toml"
+        @test d["hash"] == Ebb.change_hash("", Ebb.parse_entries(d["entries"]))
+        for (root, _, files) in walkdir(joinpath(dir, ".ebb"))
+            for f in files
+                @test !occursin(repeat("0", 64), read(joinpath(root, f), String))
+                @test !endswith(f, ".tmp")
+            end
+        end
+    end
+
+    # Unique temp writes clean up on failure and leave no .tmp / .ebb-tmp files.
+    mktempdir() do dir
+        target = joinpath(dir, "data.toml")
+        Ebb.atomic_write(target, io -> write(io, "ok\n"))
+        @test read(target, String) == "ok\n"
+        @test_throws ErrorException Ebb.atomic_write(target, io -> error("boom"))
+        @test read(target, String) == "ok\n"
+        @test readdir(dir) == ["data.toml"]
+
+        write(joinpath(dir, "f.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "f.txt"])
+        write(joinpath(dir, "f.txt"), "dirty\n")
+        run_ebb(dir, ["--auto", "restore", "f.txt"])
+        @test read(joinpath(dir, "f.txt"), String) == "one\n"
+        @test isempty(filter(f -> occursin("tmp", f), readdir(dir)))
+    end
+
+    # absnorm uses the platform path separator and preserves filesystem roots.
+    mktempdir() do dir
+        sep = Base.Filesystem.path_separator
+        @test Ebb.absnorm(dir) == normpath(dir)
+        @test Ebb.absnorm(dir * sep) == normpath(dir)
+        @test Ebb.absnorm(joinpath(dir, "sub", "..") * sep) == normpath(dir)
+        if Sys.isunix()
+            @test Ebb.absnorm("/") == "/"
+        end
+    end
+
+    # Linux disk_label reads the bare label printed by `findmnt -no LABEL`.
+    if Sys.islinux()
+        mktempdir() do bindir
+            write(joinpath(bindir, "findmnt"), "#!/bin/sh\nprintf 'TestLabel\\n'\n")
+            chmod(joinpath(bindir, "findmnt"), 0o755)
+            old_path = get(ENV, "PATH", "")
+            try
+                ENV["PATH"] = bindir * ":" * old_path
+                @test Ebb.disk_label("/") == "TestLabel"
+            finally
+                ENV["PATH"] = old_path
+            end
+        end
+    end
 end
