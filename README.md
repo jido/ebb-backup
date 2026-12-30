@@ -6,19 +6,20 @@ It is designed to be predictable and usable without prior version management exp
 ## Commands
 
 ```
-ebb touch <file...>
+ebb touch <file...>    (to)
 ```
 
 Update the specified file(s) in current repository.
 If the repository does not exist, prompts for a repository name. The default is the name of the folder from which the command is run.
 If the file is not backed up yet, the file is added to the repository.
+If the file is in the local repository but not synced yet, the command syncs the file from backup.
 
 When the argument is a directory, this command only affects files which are already backed up.
 
 *
 
 ```
-ebb ls
+ebb list    (ls)
 ```
 
 List files in the current directory with their backup status.
@@ -27,7 +28,7 @@ The command also accepts file paths to list the status of specific files or dire
 *
 
 ```
-ebb cp <source...> <target>
+ebb copy <source...> <target>    (cp)
 ```
 
 Copy files from the source location(s) to the target directory.
@@ -38,7 +39,7 @@ If it is not backed up, prompts to create a repository at that location.
 *
 
 ```
-ebb mv <source...> <target>
+ebb move <source...> <target>    (mv)
 ```
 
 Move files from the source location(s) to the target directory.
@@ -50,7 +51,7 @@ If neither is backed up, prompts to create a repository at the target location.
 *
 
 ```
-ebb rm <file...>
+ebb remove <file...>    (rm)
 ```
 
 Delete the specified file(s).
@@ -59,18 +60,42 @@ If the file was backed up, it is removed from the repository but its history is 
 *
 
 ```
-ebb freeze
+ebb restore <file...>    (re)
+```
+
+Restore the files to a backed up revision.
+Lists the files that were modified since last backup and asks for confirmation.
+Files missing from the repository are deleted on restore.
+
+This command accepts a list of files to restore back. When an argument is a directory, the command only affects backed up files.
+
+*
+
+```
+ebb skip <file...>    (sk)
+```
+
+Skip the selected file(s).
+A skipped file is not backed up, does not appear in the output of `ebb ls` and is not included when using the `--files` option.
+
+The *_ignore.ebb* file is skipped by default and contains file patterns which should be skipped in all the branches.
+Use `ebb touch` to remove files from the skipped list.
+
+*
+
+```
+ebb freeze    (fz)
 ```
 
 Stop updating the current branch in the repository.
 If an ebb command attempts to modify the repository, prompts for a new branch name then switches to it.
 
-The command also accepts a branch name as argument.
+The command also accepts a branch name as argument to freeze it.
 
 *
 
 ```
-ebb unfreeze
+ebb unfreeze    (uz)
 ```
 
 Allow updating of the current branch in the repository.
@@ -79,7 +104,7 @@ The command also accepts a branch name as argument.
 *
 
 ```
-ebb update
+ebb update    (up)
 ```
 
 Start updating the current branch in the repository, equivalent to `ebb unfreeze` in its basic form.
@@ -90,7 +115,7 @@ If a change is specified which is not the latest, prompts for a new branch name 
 *
 
 ```
-ebb merge
+ebb merge    (me)
 ```
 
 Merge the current branch with the parent branch.
@@ -100,11 +125,23 @@ The parent branch receives the latest changes from current branch. If the merge 
 *
 
 ```
-ebb edit
+ebb edit    (ed)
 ```
 
 Edit the change description of the last update in current branch.
 The command also accepts a search pattern to find an older change description for editing.
+
+*
+
+```
+ebb diff
+```
+
+Display the differences between the current files and backed up files.
+If a file is not text its backup is copied to a temporary location so it can be compared.
+The command prompts to delete temporary files when it is done.
+
+The command also accepts file paths to display the differences for specific files or directories.
 
 *
 
@@ -128,32 +165,12 @@ Display the branches which can be updated and their relations.
 *
 
 ```
-ebb restore
-```
-
-Restore the files to a backed up revision.
-Lists the files that were modified since last backup and asks for confirmation.
-Files missing from the repository are deleted on restore.
-
-This command accepts a list of files to restore back. When an argument is a directory, the command only affects backed up files.
-
-*
-
-```
-ebb diff
-```
-
-Display the differences between the current files and backed up files.
-If a file is not text its backup is copied to a temporary location so it can be compared.
-The command prompts to delete temporary files when it is done.
-
-*
-
-```
 ebb clone <url>
 ```
 
-Clone a repository from a source location
+Clone a repository from a source location.
+
+If a repository with the same name already exists, prompts to rename the cloned repository. 
 
 *
 
@@ -161,33 +178,37 @@ Clone a repository from a source location
 ebb clone . <url>
 ```
 
-Clone the local repository to a target location
+Clone the local repository to a target location. All backed up files are uploaded to the location.
+
+If a repository with the same name already exists at the target location, prompts for a new remote name before cloning.
 
 *
 
 ```
-ebb push
+ebb push    (ph)
 ```
 
 Push the latest changes in current branch to the repositories related by cloning.
 If the local repository is not up to date with the remote repository, prompts to pull and merge changes.
 
-The command also accepts a remote repository location as argument.
+The command also accepts a remote repository location or name and a list of local file or directory paths as argument.
 
 *
 
 ```
-ebb pull
+ebb pull    (pl)
 ```
 
-Pull all the latest changes from the repositories related by cloning.
-The command also accepts a remote repository location as argument.
+Pull the latest changes from the repositories related by cloning.
+The command also accepts a remote repository location or name and a list of remote file or directory paths as argument.
+
+If the remote branch is different from current branch, prompts to switch branch. 
 
 
 ## Flags
 
 ```
---show
+--show    (-s)
 ```
 
 Show what the command will do but don't perform any action.
@@ -195,7 +216,17 @@ Show what the command will do but don't perform any action.
 *
 
 ```
---tree
+--detail    (-d)
+```
+
+Show in detail what the command will do but don't perform any action.
+
+When showing an edit or a merge, give the differences for each file. When displaying a log list all the affected files.
+
+*
+
+```
+--tree    (-r)
 ```
 
 When an argument is a directory, applies the command to all its subdirectories.
@@ -203,7 +234,7 @@ When an argument is a directory, applies the command to all its subdirectories.
 *
 
 ```
---files
+--files    (-i)
 ```
 
 When an argument is a directory, applies the command to the files inside the directory instead.
@@ -212,7 +243,7 @@ That includes files which are not backed up.
 *
 
 ```
---all
+--all    (-a)
 ```
 
 Equivalent to `--tree --files`.
@@ -231,7 +262,7 @@ When updating from a past revision, delete all newer revisions. It saves from cr
 *
 
 ```
---changes <number>
+--changes <number>    (-c)
 ```
 
 Set the number of changes the command applies back to. Default is one.
@@ -246,21 +277,24 @@ changes would be displayed.
 *
 
 ```
---from <branch@change>
+--from <repo:branch@change>    (-f)
 ```
 
-Select the source branch and/or change.
+Select the repository and/or source branch and/or change.
+If the change is not from the selected branch, takes the branch state from when it was made.
 
 *
 
 ```
---sync
+--sync    (-y)
 ```
 
 If used with update, synchronise all the files with the latest revision in the branch.
 
 When merging, do not end current branch and just synchronise it with the parent branch.
 The current branch does not switch. The parent branch is not updated.
+
+When cloning a repository the remote files are copied locally.
 
 When pulling remote changes they are merged into current branch. If the merge generates conflicts, prompt to resolve them.
 
@@ -271,7 +305,7 @@ If there are merge conflicts abort the push and prompt to resolve them.
 *
 
 ```
---opt-out
+--opt-out    (-p)
 ```
 
 Do not prompt to create a repository.
@@ -279,7 +313,7 @@ Do not prompt to create a repository.
 *
 
 ```
---auto
+--auto    (-u)
 ```
 
 Select the default answer to the prompts.
