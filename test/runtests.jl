@@ -212,4 +212,259 @@ end
         @test code == 0
         @test !isfile(joinpath(dir, "loose.txt"))
     end
+
+    # Usage version, --help (general and per command), root naming default.
+    @test occursin(Ebb.VERSION, Ebb.USAGE)
+    proj = TOML.parsefile(joinpath(@__DIR__, "..", "Project.toml"))
+    @test Ebb.VERSION == proj["version"]
+    code, out, _ = run_ebb(pwd(), ["--help"])
+    @test code == 0
+    @test startswith(out, "ebb $(Ebb.VERSION)")
+    code, out, _ = run_ebb(pwd(), ["touch", "--help"])
+    @test code == 0
+    @test occursin("ebb touch", out)
+    code, out, _ = run_ebb(pwd(), ["--help", "edit"])
+    @test occursin("ebb edit", out)
+    code, _, _ = run_ebb(pwd(), ["--help", "bogus"])
+    @test code == 2
+    @test Ebb.default_repo_name("/", "My Disk") == "My Disk"
+    @test Ebb.default_repo_name("/", "") == "repository"
+    @test Ebb.default_repo_name("/tmp/example", "My Disk") == "example"
+
+    # Short flags and command aliases (origin mapping).
+    mktempdir() do dir
+        mkpath(joinpath(dir, "sub"))
+        write(joinpath(dir, "top.txt"), "top1\n")
+        write(joinpath(dir, "sub", "inner.txt"), "inner1\n")
+        code, out, _ = run_ebb(dir, ["-a", "touch", "."]; input = "\n")
+        @test code == 0
+        @test occursin("change 1", out)
+
+        write(joinpath(dir, "sub", "inner.txt"), "inner2\n")
+        code, out, _ = run_ebb(dir, ["-r", "touch", "."])
+        @test occursin("change 2", out)
+
+        code, out, _ = run_ebb(dir, ["-d", "-u", "log"])
+        @test occursin("sub/inner.txt", out)
+        code, out, _ = run_ebb(dir, ["-u", "-c2", "log"])
+        @test length(split(strip(out), "\n")) == 2
+        code, out, _ = run_ebb(dir, ["-f", "main@1", "-u", "log"])
+        @test length(split(strip(out), "\n")) == 1
+        code, out, _ = run_ebb(dir, ["-f", "$(basename(dir)):main@1", "-u", "log"])
+        @test code == 0
+        code, _, err = run_ebb(dir, ["-f", "nope:main", "-u", "log"])
+        @test code == 1
+        @test occursin("is not available here", err)
+
+        # -i touch . backs up direct files only (inner stays changed).
+        write(joinpath(dir, "loose.txt"), "loose\n")
+        write(joinpath(dir, "sub", "inner.txt"), "inner3\n")
+        code, out, _ = run_ebb(dir, ["-i", "touch", "."])
+        @test occursin("loose.txt", out)
+        @test !occursin("inner.txt", out)
+
+        # Aliases for implemented commands.
+        code, out, _ = run_ebb(dir, ["list", "top.txt"])
+        @test occursin("backed up", out)
+        write(joinpath(dir, "top.txt"), "dirty\n")
+        code, out, _ = run_ebb(dir, ["-u", "re", "top.txt"])
+        @test read(joinpath(dir, "top.txt"), String) == "top1\n"
+    end
+
+    mktempdir() do dir
+        write(joinpath(dir, "f.txt"), "x\n")
+        code, _, err = run_ebb(dir, ["-p", "touch", "f.txt"])
+        @test code == 1
+        @test occursin("--opt-out was given", err)
+        @test !isdir(joinpath(dir, ".ebb"))
+        code, out, _ = run_ebb(dir, ["-u", "to", "f.txt"])
+        @test occursin("change 1", out)
+        code, out, _ = run_ebb(dir, ["-s", "ls", "f.txt"])
+        @test occursin("backed up", out)
+    end
+
+    # ebb edit: inline prompt, spacing in log, empty keeps, --show, --from.
+    mktempdir() do dir
+        write(joinpath(dir, "a.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "two\n")
+        run_ebb(dir, ["touch", "a.txt"])
+
+        code, out, _ = run_ebb(dir, ["--show", "edit"])
+        @test occursin("Would edit change 2", out)
+        code, out, _ = run_ebb(dir, ["edit"]; input = "Release notes here\n")
+        @test code == 0
+        @test occursin("Edited change 2", out)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("  Release notes here", out)
+        @test occursin("Backup: a.txt", out)
+
+        code, out, _ = run_ebb(dir, ["edit"]; input = "\n")
+        @test occursin("Kept change 2", out)
+
+        code, out, _ = run_ebb(dir, ["edit"]; input = "First custom\n")
+        @test code == 0
+        code, out, _ = run_ebb(dir, ["--from", "main@1", "edit"];
+                               input = "First custom\n")
+        @test code == 0
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        # Both changes now have user messages: blank line separates them.
+        @test occursin("\n\n1 ", out)
+        @test occursin("  First custom", out)
+    end
+
+    # ebb edit with pattern: --show lists, otherwise edits each match
+    # sequentially (newest first); --auto keeps; errors are plain.
+    mktempdir() do dir
+        write(joinpath(dir, "a.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "two\n")
+        run_ebb(dir, ["touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "three\n")
+        run_ebb(dir, ["touch", "a.txt"])
+
+        code, out, _ = run_ebb(dir, ["--show", "edit", "Backup"])
+        @test length(split(strip(out), "\n")) == 3
+        @test !occursin("Edited", out)
+
+        code, out, _ = run_ebb(dir, ["ed", "Backup"];
+                               input = "Third edited\ny\nSecond edited\nyes\nFirst edited\n")
+        @test code == 0
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("Third edited", out)
+        @test occursin("Second edited", out)
+        @test occursin("First edited", out)
+        @test !occursin("Backup: a.txt", out)
+
+        # --auto edit reads the message from stdin (here empty: keep).
+        code, out, _ = run_ebb(dir, ["--auto", "edit", "edited"])
+        @test occursin("Kept change 3", out)
+        code, _, err = run_ebb(dir, ["edit", "zzz"])
+        @test code == 1
+        @test occursin("No changes match", err)
+        code, _, err = run_ebb(dir, ["edit", "["])
+        @test code == 1
+        @test occursin("Invalid search pattern", err)
+    end
+
+    # ebb edit via $EDITOR: multi-line editor output is normalised to one line.
+    mktempdir() do dir
+        write(joinpath(dir, "a.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "a.txt"])
+        script = joinpath(dir, "fake-editor.sh")
+        write(script, "#!/bin/sh\nprintf 'Edited via editor\\nsecond line\\n' > \"\$1\"\n")
+        chmod(script, 0o755)
+        ENV["EDITOR"] = script
+        try
+            code, out, _ = run_ebb(dir, ["edit"])
+            @test code == 0
+            @test occursin("Edited change 1", out)
+        finally
+            delete!(ENV, "EDITOR")
+        end
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("  Edited via editor\n  second line", out)
+    end
+
+    # Piped message mode (-u edit reads stdin to EOF, single target,
+    # remaining matches logged) and batch continue prompt defaulting to no.
+    mktempdir() do dir
+        write(joinpath(dir, "a.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "two\n")
+        run_ebb(dir, ["touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "three\n")
+        run_ebb(dir, ["touch", "a.txt"])
+
+        code, out, _ = run_ebb(dir, ["-u", "edit", "Backup"];
+                               input = "Piped message\nsecond line\n")
+        @test code == 0
+        @test occursin("Edited change 3", out)
+        @test occursin("2 more matching change(s) not edited", out)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("  Piped message\n  second line", out)
+        @test occursin("Backup: a.txt", out)
+
+        code, out, _ = run_ebb(dir, ["-u", "--from", "main@1", "edit"];
+                               input = "For first\n")
+        @test occursin("Edited change 1", out)
+
+        # Blank lines inside a message are marked, not mistaken for separators.
+        code, out, _ = run_ebb(dir, ["-u", "edit"]; input = "First\n\nThird\n")
+        @test occursin("Edited change 3", out)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("  First\n  ·\n  Third", out)
+
+        # Inline prompt shows a multiline current description as a header block.
+        code, out, _ = run_ebb(dir, ["edit"]; input = "\n")
+        @test occursin("Current description:", out)
+        @test occursin("New description (Enter keeps current):", out)
+        @test occursin("Kept change 3", out)
+
+        # Inline batch: continue prompt reads EOF -> default no, stops.
+        code, out, _ = run_ebb(dir, ["edit", "."]; input = "Batch one\n")
+        @test code == 0
+        @test occursin("Edit next matching change?", out)
+        @test occursin("Stopped; 2 more matching change(s) not edited.", out)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("Batch one", out)
+        @test occursin("For first", out)
+    end
+
+    # Object fan-out is 2x2; legacy 2-digit blobs still restore.
+    mktempdir() do dir
+        write(joinpath(dir, "f.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "f.txt"])
+        blobs = String[]
+        for (odir, _, files) in walkdir(joinpath(dir, ".ebb", "objects"))
+            for f in files
+                push!(blobs, relpath(joinpath(odir, f), dir))
+            end
+        end
+        @test length(blobs) == 1
+        @test occursin(r"^\.ebb/objects/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}$", blobs[1])
+
+        parts = splitpath(blobs[1])
+        hash = parts[3] * parts[4] * parts[5]
+        legacy = joinpath(dir, ".ebb", "objects", hash[1:2], hash[3:end])
+        mkpath(dirname(legacy))
+        mv(joinpath(dir, blobs[1]), legacy)
+        write(joinpath(dir, "f.txt"), "dirty\n")
+        code, _, _ = run_ebb(dir, ["--auto", "restore", "f.txt"])
+        @test code == 0
+        @test read(joinpath(dir, "f.txt"), String) == "one\n"
+    end
+
+    # Editor failure mid-batch: earlier edits stand, remaining count logged.
+    mktempdir() do dir
+        write(joinpath(dir, "a.txt"), "one\n")
+        run_ebb(dir, ["--auto", "touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "two\n")
+        run_ebb(dir, ["touch", "a.txt"])
+        write(joinpath(dir, "a.txt"), "three\n")
+        run_ebb(dir, ["touch", "a.txt"])
+        script = joinpath(dir, "fail-editor.sh")
+        write(script, raw"""#!/bin/sh
+n=0
+if [ -f .editor-count ]; then n=$(cat .editor-count); fi
+n=$((n+1))
+echo $n > .editor-count
+if [ $n -ge 2 ]; then exit 1; fi
+printf 'Editor batch %s\n' "$n" > "$1"
+""")
+        chmod(script, 0o755)
+        ENV["EDITOR"] = script
+        code = 0; out = ""; err = ""
+        try
+            code, out, err = run_ebb(dir, ["edit", "Backup"]; input = "y\n")
+        finally
+            delete!(ENV, "EDITOR")
+        end
+        @test code == 1
+        @test occursin("Editor '", err) && occursin("failed", err)
+        @test occursin("Stopped; 2 matching change(s) not edited.", out)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("Editor batch 1", out)
+        @test occursin("Backup: a.txt", out)
+    end
 end

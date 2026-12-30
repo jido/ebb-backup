@@ -10,7 +10,7 @@ ebb touch <file...>    (to)
 ```
 
 Update the specified file(s) in current repository.
-If the repository does not exist, prompts for a repository name. The default is the name of the folder from which the command is run.
+If the repository does not exist, prompts for a repository name. The default is the name of the folder from which the command is run (at the filesystem root, the disk label when one can be read, otherwise "repository").
 If the file is not backed up yet, the file is added to the repository.
 If the file is in the local repository but not synced yet, the command syncs the file from backup.
 
@@ -317,6 +317,14 @@ Do not prompt to create a repository.
 ```
 
 Select the default answer to the prompts.
+
+*
+
+```
+--help    (-h)
+```
+
+Display the usage screen (which shows the ebb version), or the help screen for the specified command, e.g. `ebb --help edit` or `ebb edit --help`.
 
 
 ## Examples of use

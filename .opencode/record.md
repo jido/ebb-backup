@@ -169,6 +169,33 @@
   build was started.
 - Recording: the user again agreed to hand off to the `record` skill.
 
+### Intended — sixth `@think` pass (multiline messages, piped edit, object fan-out)
+
+- Multiline messages decided: editor- and stdin-entered messages may span
+  multiple lines. Line breaks are preserved (only outer whitespace/blank
+  lines stripped; CRLF normalised), not collapsed; storage encodes them
+  safely (TOML string) so display can reproduce multiple lines. `ebb log`
+  shows user-message changes as spaced, indented multi-line blocks, while
+  no-message (auto-generated) changes remain one-liners.
+- Piped message for tools decided: the existing positional pattern
+  argument to `edit` must not conflict, so the message instead arrives on
+  stdin. `ebb -u edit` (`--auto`) reads stdin to EOF as a multiline
+  message and does not treat it as an `--auto` prompt; batch editing is
+  disabled in that mode (single target: selected change, or newest
+  pattern match), and a stop logs how many further matches remain. This
+  supersedes the built `--auto` edit behaviour of keeping every
+  description.
+- Batch continue prompt decided: in editor/inline pattern batch editing,
+  after each edit a continue prompt defaults to no; `--auto` selects that
+  default and stops after the first edit. When stopping, the command logs
+  that more changes matched the filter.
+- Object fan-out decided: move from 2-hex to 2×2 nested directories
+  (`objects/<2>/<2>/<rest>`, 4 hex digits total, lazy creation), keeping
+  per-repository object stores (root and nested stores are not combined)
+  and a legacy 2-digit read fallback in blob lookup; writes always use
+  the new layout.
+- The user then chose: record this pass and build this increment now.
+
 ## Think
 
 Verdict: almost nothing executable in the Ollama-generated skeleton is
@@ -514,6 +541,41 @@ baseline is uncommitted; committing it first is the user's call. The
 user then chose: record this verdict (this subsection) and build the
 fixes now.
 
+### Think — sixth pass (multiline, piped edit, object fan-out; adopted)
+
+Multiline storage/display: preserve real line breaks in descriptions
+(outer whitespace stripped, CRLF→LF, internal blank lines kept); the
+TOML writer encodes them safely, the parsed value stays multiline, and
+the change hash is unaffected (descriptions are outside it). `ebb log`
+prints each preserved line indented for user-message changes; pattern
+search runs over the preserved text. This replaces the built
+collapse-all-whitespace normalisation.
+
+Piped `edit`: `-u/--auto edit` reads stdin to EOF as the message
+(precedence over `$EDITOR`/inline prompt), applies it to a single
+target (selected change by default, otherwise latest; with a pattern,
+the newest match), and disables batch editing; empty stdin message
+keeps the existing description. In editor/inline pattern batch mode,
+after each processed match a continue prompt (`[y/N]`, default no)
+guards the rest; stopping logs how many matching changes remain
+un-edited. `--auto` in batch selects that default (stop after first),
+which the stdin mode makes concrete. Replaces built `--auto`-keeps-all
+edit semantics.
+
+Object stores: fan-out moves from `objects/<2>/<rest>` to
+`objects/<2>/<2>/<rest>` (4 hex digits, lazily created; flat 64k dirs
+rejected as mostly-empty). Per-repository stores are kept (root and
+nested do not share one objects directory): sharing would dedup across
+repos but would couple nested history to the root store, breaking
+standalone clone/extraction and complicating future purge reachability;
+per-repo stores remain self-contained. Blob lookup gains a legacy
+2-digit read fallback; writes use the new layout only. No released
+repositories exist, so this is a format-v1 refinement to be documented
+in FORMAT.md.
+
+Readiness: all points decided and adopted; the user chose to build
+this increment immediately after recording.
+
 ## Look
 
 ### Look — MVP build verification
@@ -609,3 +671,20 @@ still to document the folder-name default — the user's own task — and
 clone-time naming undecided for when `clone` is built). The user chose
 to record this look and then stop; the two FORMAT.md precisions were
 not fixed in this pass.
+
+### Look — multiline/stdin edit & object fan-out increment
+
+The sixth-pass increment was built and verified at `@look` time:
+multiline descriptions preserved (outer strip only, CRLF→LF, TOML-encoded
+on disk, indented multi-line blocks in `log`), `-u edit` reading stdin
+to EOF as a single-target message with remaining-match logging, batch
+continue prompt defaulting to no, 2×2 object fan-out with legacy
+2-digit read fallback and per-repo stores kept, FORMAT.md updated.
+Verification: 134/134 tests plus probes (stdin winning over a set
+`$EDITOR`, blank-line preservation in log output and in the manifest's
+raw TOML). Verdict: matches, with three minor issues noted — editor
+failure mid-batch logs no remaining count; the inline prompt prints a
+multiline current description awkwardly inside the bracket; blank lines
+inside a displayed message are visually indistinguishable from block
+separators. The user chose to record this look and then build fixes for
+those three minor issues.

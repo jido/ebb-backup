@@ -8,6 +8,7 @@ using Random
 export main
 
 const FORMAT_VERSION = 1
+const VERSION = "0.1.0"
 const GENESIS = repeat("0", 64)
 const DEFAULT_BRANCH = "main"
 
@@ -49,7 +50,9 @@ mutable struct Opts
     all::Bool
     purge::Bool
     sync::Bool
+    detail::Bool
     changes::Union{Nothing,Int}
+    from_repo::Union{Nothing,String}
     from_branch::Union{Nothing,String}
     from_change::Union{Nothing,String}
     command::String
@@ -57,28 +60,128 @@ mutable struct Opts
 end
 
 const USAGE = """
+ebb $VERSION — back up file revisions in a local repository
+
 Usage: ebb [flags] <command> [arguments]
 
 Commands:
-  touch <file...>     Back up file(s) into the repository (creates one if needed)
-  ls [path...]        List files with their backup status
-  restore [path...]   Restore files to a backed-up revision
-  log [path...]       Show the history of changes
+  touch (to) <file...>    Back up file(s) into the repository (creates one if needed)
+  list (ls) [path...]     List files with their backup status
+  restore (re) [path...]  Restore files to a backed-up revision
+  log [path...]           Show the history of changes
+  edit (ed) [pattern]     Edit a change description (see: ebb --help edit)
 
-Flags (same meaning on every command):
-  --show              Show what would happen, change nothing
-  --auto              Accept the default answer to prompts
-  --opt-out           Never prompt to create a repository
-  --tree              Apply to all subdirectories of a directory argument
-  --files             Apply to files inside a directory argument (including
+Flags (same meaning on every command; short forms in parentheses):
+  --show (-s)         Show what would happen, change nothing
+  --detail (-d)       Show in detail: affects 'log' file lists and 'edit' listings
+  --auto (-u)         Accept the default answer to prompts
+  --opt-out (-p)      Never prompt to create a repository
+  --tree (-r)         Apply to all subdirectories of a directory argument
+  --files (-i)        Apply to files inside a directory argument (including
                       files that are not backed up yet)
-  --all               Equivalent to --tree --files
-  --changes <number>  Count changes back from the latest (default 1;
+  --all (-a)          Equivalent to --tree --files
+  --changes (-c) <n>  Count changes back from the latest (default 1;
                       'log' without it asks, defaulting to all changes —
                       use --auto to log everything without asking,
                       --show log only reports how many would be shown)
-  --from <branch@change>  Select the source branch and/or change
+  --from (-f) <repo:branch@change>  Select the source repository/branch/change
+  --help (-h)         Show this usage, or help for one command: ebb --help <command>
+
+Run 'ebb --help <command>' for command-specific help.
 """
+
+const COMMAND_ALIASES = Dict(
+    "to" => "touch",
+    "list" => "ls",
+    "re" => "restore",
+    "ed" => "edit",
+)
+
+const HELP_TEXTS = Dict(
+    "touch" => """
+    ebb $VERSION — touch (to)
+
+    Usage: ebb touch [flags] <file...>
+
+    Back up the specified file(s) into the current repository, as one new
+    change. If no repository exists, prompts for a repository name (default:
+    the folder name; at the filesystem root, the disk label when available,
+    else 'repository') and creates one. A directory argument only affects
+    files that are already backed up, unless --files/-i or --all/-a is given;
+    --tree/-r recurses into subdirectories.
+
+    Examples:
+      ebb touch Report.doc
+      ebb --all touch .
+    """,
+    "ls" => """
+    ebb $VERSION — list (ls)
+
+    Usage: ebb ls [flags] [path...]
+
+    List files with their backup status: backed up, changed since backup,
+    not backed up, or missing (still in backup). With no path, lists the
+    current directory. Directories are listed directly unless --tree/-r or
+    --all/-a recurses. Nested repositories are reported, not descended into.
+
+    Example:
+      ebb ls sub/Report.doc
+    """,
+    "restore" => """
+    ebb $VERSION — restore (re)
+
+    Usage: ebb restore [flags] [path...]
+
+    Restore files to a backed-up revision, after listing what will change
+    and asking for confirmation (--auto confirms). With --changes/-c N (or
+    --from/-f), restores to that earlier state; per path, only changes
+    involving the path are counted. Tracked files absent from the target
+    snapshot are deleted; untracked files are deleted only under
+    --files/-i or --all/-a scope.
+
+    Examples:
+      ebb restore Report.doc
+      ebb --all --changes 2 restore .
+    """,
+    "log" => """
+    ebb $VERSION — log
+
+    Usage: ebb log [flags] [path...]
+
+    Display the history of changes, newest first, one line per change.
+    Changes with a user-written message are shown with spacing and the
+    message on its own indented line. Without --changes/-c, asks whether
+    to show all changes (the default) or just a few; --auto (-u) logs
+    everything without asking, --show (-s) only reports how many changes
+    would be displayed, and --detail (-d) lists the affected files of
+    each change. With paths, only changes involving them are shown.
+
+    Examples:
+      ebb log
+      ebb --changes 10 log
+      ebb --detail log Report.doc
+    """,
+    "edit" => """
+    ebb $VERSION — edit (ed)
+
+    Usage: ebb edit [flags] [pattern]
+
+    Edit the description of the last change (select another with
+    --from/-f, or count it back with --changes/-c). With a search pattern
+    (a regular expression), matches are collected newest-first: --show
+    lists them without editing; without --show, every match is edited in
+    turn. Editing uses \$EDITOR when set, otherwise asks inline; Enter
+    keeps the existing description, and after each batch edit a continue
+    prompt defaults to no. For tools, --auto/-u reads the new message from
+    stdin until EOF and applies it to a single change (no batch editing),
+    logging how many further matches were not edited. Messages may span
+    multiple lines; line breaks are preserved.
+
+    Examples:
+      ebb edit
+      ebb --show edit 'release-4\\.6'
+    """,
+)
 
 # ---------------------------------------------------------------- utilities
 
@@ -122,7 +225,21 @@ store_path(repo::Repo, parts...) = joinpath(repo.store, parts...)
 
 function blob_path(repo::Repo, hash)
     length(hash) == 64 || throw(EbbError("Corrupt repository: bad content hash '$hash'."))
+    return joinpath(repo.store, "objects", hash[1:2], hash[3:4], hash[5:end])
+end
+
+function blob_path_legacy(repo::Repo, hash)
+    length(hash) == 64 || throw(EbbError("Corrupt repository: bad content hash '$hash'."))
     return joinpath(repo.store, "objects", hash[1:2], hash[3:end])
+end
+
+# Current (2x2) layout first, then the legacy 2-digit layout written by
+# earlier builds. Writes always use the current layout.
+function find_blob(repo::Repo, hash)
+    path = blob_path(repo, hash)
+    isfile(path) && return path
+    legacy = blob_path_legacy(repo, hash)
+    return isfile(legacy) ? legacy : path
 end
 
 function hash_stream(io::IO)
@@ -432,7 +549,7 @@ end
 
 function write_blob(repo::Repo, entry, source_abs)
     dest = blob_path(repo, entry.hash)
-    isfile(dest) && return nothing
+    isfile(find_blob(repo, entry.hash)) && return nothing
     mkpath(dirname(dest))
     tmp = dest * ".tmp"
     if entry.kind == "symlink"
@@ -449,6 +566,10 @@ end
 # ---------------------------------------------------------------- source resolution (--from / --changes)
 
 function resolve_start(repo::Repo, opts::Opts)
+    if opts.from_repo !== nothing && opts.from_repo != repo.name && opts.from_repo != repo.id
+        throw(EbbError("Repository '$(opts.from_repo)' is not available here; this is " *
+                       "'$(repo.name)'. Cloned repositories are not supported yet."))
+    end
     branch = opts.from_branch === nothing || opts.from_branch == "" ? DEFAULT_BRANCH : opts.from_branch
     branch != DEFAULT_BRANCH &&
         throw(EbbError("This version of ebb has only the '$DEFAULT_BRANCH' branch."))
@@ -559,11 +680,75 @@ end
 
 # ---------------------------------------------------------------- CLI parsing
 
+const BOOL_SHORTS = Dict(
+    's' => :show, 'd' => :detail, 'u' => :auto, 'p' => :optout,
+    'r' => :tree, 'i' => :files, 'a' => :all, 'y' => :sync,
+)
+
+# Scans arguments for --help/-h anywhere; returns (help_requested, topic).
+# The first non-flag token (skipping values of --changes/--from and their
+# short forms) is the topic command, if any.
+function help_request(args)
+    help = false
+    topic = nothing
+    i = 1
+    while i <= length(args)
+        tok = args[i]
+        if startswith(tok, "--")
+            body = tok[3:end]
+            eq = findfirst('=', body)
+            name = eq === nothing ? body : body[1:eq-1]
+            if name == "help"
+                help = true
+            elseif (name == "changes" || name == "from") && eq === nothing
+                i += 1
+            end
+        elseif startswith(tok, "-") && length(tok) > 1
+            chars = tok[2:end]
+            j = 1
+            while j <= length(chars)
+                ch = chars[j]
+                if ch == 'h'
+                    help = true
+                elseif ch == 'c' || ch == 'f'
+                    j == length(chars) && (i += 1)
+                    break
+                end
+                j += 1
+            end
+        elseif topic === nothing
+            topic = tok
+        end
+        i += 1
+    end
+    return (help, topic)
+end
+
 function parse_cli(args)
-    opts = Opts(false, false, false, false, false, false, false, false,
-                nothing, nothing, nothing, "", String[])
+    opts = Opts(false, false, false, false, false, false, false, false, false,
+                nothing, nothing, nothing, nothing, "", String[])
     positional = String[]
     i = 1
+
+    function apply_changes(v)
+        n = tryparse(Int, v)
+        (n === nothing || n < 1) && throw(UsageError("--changes needs a positive number."))
+        opts.changes = n
+        return nothing
+    end
+    function apply_from(v)
+        at = findfirst('@', v)
+        change = at === nothing ? "" : v[at+1:end]
+        left = at === nothing ? v : v[1:at-1]
+        colon = findfirst(':', left)
+        repo = colon === nothing ? "" : left[1:colon-1]
+        branch = colon === nothing ? left : left[colon+1:end]
+        opts.from_repo = isempty(repo) ? nothing : repo
+        opts.from_branch = isempty(branch) ? nothing : branch
+        opts.from_change = isempty(change) ? nothing : change
+        return nothing
+    end
+
     while i <= length(args)
         tok = args[i]
         if startswith(tok, "--")
@@ -577,26 +762,43 @@ function parse_cli(args)
                 i += 1
                 return args[i]
             end
-            if name == "show" || name == "auto" || name == "opt-out" ||
+            if name == "show" || name == "detail" || name == "auto" || name == "opt-out" ||
                name == "tree" || name == "files" || name == "all" ||
                name == "purge" || name == "sync"
                 setfield!(opts, Symbol(replace(name, "-" => "")), true)
             elseif name == "changes"
-                v = need_value(name)
-                n = tryparse(Int, v)
-                (n === nothing || n < 1) && throw(UsageError("--changes needs a positive number."))
-                opts.changes = n
+                apply_changes(need_value(name))
             elseif name == "from"
-                v = need_value(name)
-                at = findfirst('@', v)
-                if at === nothing
-                    opts.from_branch = v
-                else
-                    opts.from_branch = v[1:at-1]
-                    opts.from_change = v[at+1:end]
-                end
+                apply_from(need_value(name))
+            elseif name == "help"
+                # Handled before parse_cli; ignore here.
             else
                 throw(UsageError("Unknown flag --$name."))
+            end
+        elseif startswith(tok, "-") && length(tok) > 1
+            chars = tok[2:end]
+            j = 1
+            while j <= length(chars)
+                ch = chars[j]
+                if haskey(BOOL_SHORTS, ch)
+                    setfield!(opts, BOOL_SHORTS[ch], true)
+                elseif ch == 'c' || ch == 'f'
+                    v = if j < length(chars)
+                        chars[j+1:end]
+                    else
+                        i + 1 <= length(args) ||
+                            throw(UsageError("Flag -$ch needs a value."))
+                        i += 1
+                        args[i]
+                    end
+                    ch == 'c' ? apply_changes(v) : apply_from(v)
+                    break
+                elseif ch == 'h'
+                    # Handled before parse_cli; ignore here.
+                else
+                    throw(UsageError("Unknown flag -$ch."))
+                end
+                j += 1
             end
         else
             push!(positional, tok)
@@ -604,10 +806,10 @@ function parse_cli(args)
         i += 1
     end
     isempty(positional) && throw(UsageError("No command given."))
-    opts.command = positional[1]
+    opts.command = get(COMMAND_ALIASES, positional[1], positional[1])
     opts.args = positional[2:end]
-    opts.command in ("touch", "ls", "restore", "log") ||
-        throw(UsageError("Unknown command '$(opts.command)'."))
+    opts.command in ("touch", "ls", "restore", "log", "edit") ||
+        throw(UsageError("Unknown command '$(positional[1])'."))
     return opts
 end
 
@@ -681,8 +883,50 @@ function auto_description(paths)
     end
 end
 
+function disk_label(root)
+    try
+        out = if Sys.isapple()
+            read(pipeline(`diskutil info $root`; stderr = devnull), String)
+        elseif Sys.islinux()
+            try
+                read(pipeline(`findmnt -no LABEL $root`; stderr = devnull), String)
+            catch
+                ""
+            end
+        elseif Sys.iswindows()
+            read(pipeline(`vol $root`; stderr = devnull), String)
+        else
+            ""
+        end
+        for line in split(out, '\n')
+            for marker in ("Volume Name:", "Volume in drive", "LABEL:")
+                if occursin(marker, line)
+                    label = strip(split(line, "is", limit = 2)[end])
+                    label = strip(label, ':')
+                    return strip(label)
+                end
+            end
+        end
+    catch
+        return ""
+    end
+    return ""
+end
+
+# Repository name suggested at creation: a folder's own name, except at a
+# filesystem root where the folder name is empty — there the disk label is
+# used when one can be read, falling back to "repository".
+function default_repo_name(root, label = nothing)
+    if dirname(root) == root
+        lab = label === nothing ? disk_label(root) : label
+        return isempty(lab) ? "repository" : lab
+    end
+    name = basename(root)
+    return isempty(name) ? "repository" : name
+end
+
 function prompted_new_repo(root, opts, in_io, out_io)
-    default_name = basename(root) == "" ? "repository" : basename(root)
+    default_name = default_repo_name(root)
     name = default_name
     if !opts.auto
         answer = prompt_line(in_io, out_io,
@@ -705,9 +949,10 @@ function cmd_touch(opts, in_io, out_io, err_io)
     if opts.changes !== nothing
         println(err_io, "warning: --changes has no effect on 'touch'; ignoring it.")
     end
-    if opts.from_branch !== nothing || opts.from_change !== nothing
+    if opts.from_branch !== nothing || opts.from_change !== nothing || opts.from_repo !== nothing
         println(err_io, "warning: --from has no effect on 'touch'; ignoring it.")
     end
+    opts.detail && println(err_io, "warning: --detail has no effect on 'touch'; ignoring it.")
     isempty(opts.args) && throw(UsageError("'ebb touch' needs at least one file."))
     cwd = pwd()
     repo = find_repo(cwd)
@@ -834,6 +1079,7 @@ function cmd_touch(opts, in_io, out_io, err_io)
         "parent" => parent_hash,
         "timestamp" => timestamp_now(),
         "description" => description,
+        "description_source" => "auto",
         "entries" => [entry_dict(e) for e in entries_sorted],
         "operations" => operations,
     )
@@ -873,6 +1119,7 @@ function cmd_ls(opts, in_io, out_io, err_io)
     warn_common(opts, err_io)
     opts.optout && println(err_io, "warning: --opt-out has no effect on 'ls'; ignoring it.")
     opts.auto && println(err_io, "warning: --auto has no effect on 'ls'; ignoring it.")
+    opts.detail && println(err_io, "warning: --detail has no effect on 'ls'; ignoring it.")
     repo = require_repo()
     start_hash, _ = resolve_start(repo, opts)
     if opts.changes !== nothing
@@ -933,6 +1180,7 @@ end
 function cmd_restore(opts, in_io, out_io, err_io)
     warn_common(opts, err_io)
     opts.optout && println(err_io, "warning: --opt-out has no effect on 'restore'; ignoring it.")
+    opts.detail && println(err_io, "warning: --detail has no effect on 'restore'; ignoring it.")
     repo = require_repo()
     head_hash, _ = load_head(repo)
     head_map = snapshot_map_at(repo, head_hash; write_cache = !opts.show)
@@ -997,7 +1245,7 @@ function cmd_restore(opts, in_io, out_io, err_io)
         target = resolve_target_entry(repo, rel, opts, head_map)
         if target !== nothing
             # Verify the blob before prompting or writing anything.
-            bpath = blob_path(repo, target.hash)
+            bpath = find_blob(repo, target.hash)
             if target.kind == "symlink"
                 ok = isfile(bpath) && bytes2hex(sha256(codeunits(target.target))) == target.hash
                 ok || throw(EbbError("Backed-up history is damaged: stored data for '$rel' is missing or corrupt."))
@@ -1069,7 +1317,7 @@ function cmd_restore(opts, in_io, out_io, err_io)
             end
             symlink(target.target, abs_path)
         else
-            bpath = blob_path(repo, target.hash)
+            bpath = find_blob(repo, target.hash)
             tmp = abs_path * ".ebb-tmp"
             cp(bpath, tmp, force = true)
             if islink(abs_path)
@@ -1090,6 +1338,182 @@ function cmd_restore(opts, in_io, out_io, err_io)
     println(out_io, "Restored $(length(restore_plan)) file(s)" *
             (isempty(delete_plan) ? "." : ", deleted $(length(delete_plan)) file(s)."))
     unchanged > 0 && println(out_io, "$unchanged file(s) already matched the backup.")
+    return 0
+end
+
+# ---------------------------------------------------------------- edit
+
+description_source(d) = getstr(d, "description_source",
+    (getstr(d, "description") == "" || startswith(getstr(d, "description"), "Backup:")) ?
+    "auto" : "user")
+
+# Preserve real line breaks: normalise CRLF to LF and strip only the outer
+# whitespace/blank lines; internal lines and blank lines are kept.
+function normalize_description(s)
+    t = replace(replace(s, "\r\n" => "\n"), '\r' => '\n')
+    return strip(t)
+end
+
+function edit_via_editor(current)
+    editor = strip(get(ENV, "EDITOR", ""))
+    path = tempname()
+    write(path, current * "\n")
+    try
+        words = Base.shell_split(editor)
+        isempty(words) && return nothing
+        try
+            run(Cmd(vcat(words, [path])))
+        catch
+            throw(EbbError("Editor '$editor' failed; description unchanged."))
+        end
+        content = isfile(path) ? read(path, String) : ""
+        return isempty(strip(content)) ? nothing : content
+    finally
+        rm(path; force = true)
+    end
+end
+
+function print_change(out_io, idx, num, hash, ts, desc, source, touched, detail)
+    if source == "user"
+        idx > 1 && println(out_io)
+        println(out_io, "$num $(hash[1:12]) $ts")
+        for line in split(desc, '\n')
+            println(out_io, isempty(line) ? "  ·" : "  $line")
+        end
+    else
+        println(out_io, "$num $(hash[1:12]) $ts $desc")
+    end
+    if detail
+        for f in touched
+            println(out_io, "    $f")
+        end
+    end
+    return nothing
+end
+
+function cmd_edit(opts, in_io, out_io, err_io)
+    warn_common(opts, err_io)
+    opts.optout && println(err_io, "warning: --opt-out has no effect on 'edit'; ignoring it.")
+    if opts.tree || opts.files || opts.all
+        println(err_io, "warning: --tree/--files/--all have no effect on 'edit'; ignoring them.")
+    end
+    pattern = isempty(opts.args) ? nothing : opts.args[1]
+    if length(opts.args) > 1
+        throw(UsageError("'ebb edit' accepts at most one search pattern (quote it if it contains spaces)."))
+    end
+    if opts.detail && !(opts.show && pattern !== nothing)
+        println(err_io, "warning: --detail has no effect on 'edit' here; ignoring it.")
+    end
+    repo = require_repo()
+    start_hash, start_depth = resolve_start(repo, opts)
+
+    targets = Tuple{Int,String}[]
+    if pattern === nothing
+        nback = opts.changes === nothing ? 0 : opts.changes - 1
+        push!(targets, (start_depth - nback, step_back(repo, start_hash, nback)))
+    else
+        regex = try
+            Regex(pattern)
+        catch
+            throw(EbbError("Invalid search pattern '$pattern'."))
+        end
+        depth = start_depth
+        h = start_hash
+        while h != GENESIS && h != ""
+            d = read_toml_file(store_path(repo, "changes", h * ".toml"))
+            occursin(regex, getstr(d, "description")) && push!(targets, (depth, h))
+            h = parent_of(repo, h)
+            depth -= 1
+        end
+    end
+
+    if opts.show
+        if pattern === nothing
+            num, hash = targets[1]
+            d = read_toml_file(store_path(repo, "changes", hash * ".toml"))
+            println(out_io, "Would edit change $num: $(getstr(d, "description"))")
+        else
+            isempty(targets) && println(out_io, "No changes match '$pattern'.")
+            for (idx, (num, hash)) in enumerate(targets)
+                d = read_toml_file(store_path(repo, "changes", hash * ".toml"))
+                print_change(out_io, idx, num, hash, getstr(d, "timestamp"),
+                             getstr(d, "description"), description_source(d),
+                             touched_of(repo, hash), opts.detail)
+            end
+        end
+        return 0
+    end
+
+    pattern !== nothing && isempty(targets) &&
+        throw(EbbError("No changes match '$pattern'."))
+
+    total_targets = length(targets)
+    # --auto edit is the tools' path: the message arrives on stdin, read to
+    # EOF (multiline preserved), and is applied to a single target. Batch
+    # editing is disabled in this mode; stdin here is data, not a prompt.
+    stdin_message = nothing
+    if opts.auto
+        stdin_message = normalize_description(read(in_io, String))
+        targets = targets[1:1]
+    end
+
+    use_editor = !isempty(strip(get(ENV, "EDITOR", "")))
+    for (idx, (num, hash)) in enumerate(targets)
+        path = store_path(repo, "changes", hash * ".toml")
+        d = read_toml_file(path)
+        current = getstr(d, "description")
+        if opts.auto
+            if isempty(stdin_message) || stdin_message == current
+                println(out_io, "Kept change $num description.")
+            else
+                d["description"] = stdin_message
+                d["description_source"] = "user"
+                atomic_write_toml(path, d)
+                println(out_io, "Edited change $num description.")
+                if pattern !== nothing && total_targets > 1
+                    println(out_io, "Stopped after the first edit; " *
+                                    "$(total_targets - 1) more matching change(s) not edited.")
+                end
+            end
+            continue
+        end
+        raw = if use_editor
+            try
+                edit_via_editor(current)
+            catch e
+                if e isa EbbError && pattern !== nothing
+                    println(out_io, "Stopped; $(length(targets) - idx + 1) matching change(s) not edited.")
+                end
+                rethrow()
+            end
+        elseif occursin('\n', current)
+            println(out_io, "Current description:")
+            for line in split(current, '\n')
+                println(out_io, isempty(line) ? "" : "  $line")
+            end
+            answer = prompt_line(in_io, out_io, "New description (Enter keeps current): ")
+            isempty(answer) ? nothing : answer
+        else
+            answer = prompt_line(in_io, out_io, "New description [$current]: ")
+            isempty(answer) ? nothing : answer
+        end
+        new_desc = raw === nothing ? "" : normalize_description(raw)
+        if isempty(new_desc) || new_desc == current
+            println(out_io, "Kept change $num description.")
+        else
+            d["description"] = new_desc
+            d["description_source"] = "user"
+            atomic_write_toml(path, d)
+            println(out_io, "Edited change $num description.")
+        end
+        if pattern !== nothing && idx < length(targets)
+            answer = prompt_line(in_io, out_io, "Edit next matching change? [y/N]: ")
+            if !(lowercase(answer) in ("y", "yes"))
+                println(out_io, "Stopped; $(length(targets) - idx) more matching change(s) not edited.")
+                break
+            end
+        end
+    end
     return 0
 end
 
@@ -1127,14 +1551,15 @@ function cmd_log(opts, in_io, out_io, err_io)
         end
     end
 
-    matches = Tuple{Int,String,String,String}[]
+    matches = Tuple{Int,String,String,String,String,Vector{String}}[]
     depth = start_depth
     h = start_hash
     while h != GENESIS && h != ""
         touched = touched_of(repo, h)
         if any(matches_target, touched)
             d = read_toml_file(store_path(repo, "changes", h * ".toml"))
-            push!(matches, (depth, h, getstr(d, "timestamp"), getstr(d, "description")))
+            push!(matches, (depth, h, getstr(d, "timestamp"), getstr(d, "description"),
+                            description_source(d), touched))
         end
         h = parent_of(repo, h)
         depth -= 1
@@ -1147,8 +1572,8 @@ function cmd_log(opts, in_io, out_io, err_io)
     end
     shown = limit === nothing ? matches : matches[1:min(length(matches), limit)]
     isempty(shown) && println(out_io, "No changes recorded.")
-    for (num, hash, ts, desc) in shown
-        println(out_io, "$num $(hash[1:12]) $ts $desc")
+    for (idx, (num, hash, ts, desc, source, touched)) in enumerate(shown)
+        print_change(out_io, idx, num, hash, ts, desc, source, touched, opts.detail)
     end
     return 0
 end
@@ -1156,6 +1581,23 @@ end
 # ---------------------------------------------------------------- entry point
 
 function main(args = ARGS; stdin_io = stdin, stdout_io = stdout, stderr_io = stderr)
+    help_flag, help_topic = help_request(args)
+    if help_flag
+        if help_topic === nothing
+            print(stdout_io, USAGE)
+            return 0
+        end
+        canon = get(COMMAND_ALIASES, help_topic, help_topic)
+        text = get(HELP_TEXTS, canon, nothing)
+        if text === nothing
+            println(stderr_io, "ebb: Unknown command '$help_topic'.")
+            println(stderr_io)
+            print(stderr_io, USAGE)
+            return 2
+        end
+        print(stdout_io, text)
+        return 0
+    end
     opts = try
         parse_cli(args)
     catch e
@@ -1176,6 +1618,8 @@ function main(args = ARGS; stdin_io = stdin, stdout_io = stdout, stderr_io = std
             return cmd_restore(opts, stdin_io, stdout_io, stderr_io)
         elseif opts.command == "log"
             return cmd_log(opts, stdin_io, stdout_io, stderr_io)
+        elseif opts.command == "edit"
+            return cmd_edit(opts, stdin_io, stdout_io, stderr_io)
         end
     catch e
         if e isa EbbError
