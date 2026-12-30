@@ -499,6 +499,21 @@ Readiness: all `@look` gaps are decided and scoped for a fix build.
 Per the user's choice the work pauses here after recording; the fix
 build can start when the user prompts it.
 
+### Think — readiness check (post-fifth-pass)
+
+Verdict: ready to build the fixes. Evidence at check time: recorded
+fifth-pass decisions cover every `@look` gap; baseline re-verified
+(`julia --project=. test/runtests.jl` → 35/35); `FORMAT.md` and
+prototype retirement are scoped fix-build work, not blockers. The only
+remaining details are explicitly build-time items from the fifth pass
+(exact `log` prompt wording/invalid-answer handling, README `--changes`
+default exception wording). Assumption noted: no pre-existing `.ebb`
+repositories need migration (MVP is uncommitted working-tree files), so
+format v1 can incorporate the fixes from the start. Process note: the
+baseline is uncommitted; committing it first is the user's call. The
+user then chose: record this verdict (this subsection) and build the
+fixes now.
+
 ## Look
 
 ### Look — MVP build verification
@@ -567,3 +582,30 @@ Verification result: 35/35 tests pass; verdict mismatches (partial).
 The user then chose: record this `@look` outcome (this section), then
 revisit the gaps with another `@think` pass. No fixes were made during
 `@look`.
+
+### Look — fix build (other issues)
+
+After the fifth `@think` pass the adopted fixes were built: wired
+`current.toml` cache (validated/rebuilt except under `--show`), `log`
+prompt with `--auto` = all and `--show` = count-only, strict initial
+`touch .` (creates repo, backs up nothing, guidance message),
+per-command inapplicable-flag warnings, widened-only untracked deletion
+on restore and as-of-Nth-involving per-path `--changes` confirmed,
+`FORMAT.md` written (layout, canonical hash encoding, derived files,
+nested indirection, reserved optional per-entry `merge` field),
+`src/Files.jl` and `src/ollama-generated/` deleted, nested registry
+writes removed, and pinning tests added (65/65 passing at verification,
+including a `./bin/ebb` smoke run through the working tree).
+
+A focused `@look` on the fix build (other issues) then verified:
+cache repair semantics under `--show` vs plain `ls`, `--show`/`--auto`
+`log` counts from a `--from` start, warning matrix, prototype deletion,
+registry removal, and FORMAT.md accuracy against the code. Verdict:
+matches. Two minor documentation precisions were noted (index file is
+rebuilt in memory on reads and rewritten on touch, contrary to a broad
+reading of FORMAT.md's rebuild sentence; the nested `store` example is
+depth-specific), plus the previously noted open items (README/FORMAT
+still to document the folder-name default — the user's own task — and
+clone-time naming undecided for when `clone` is built). The user chose
+to record this look and then stop; the two FORMAT.md precisions were
+not fixed in this pass.

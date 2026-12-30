@@ -73,7 +73,10 @@ Flags (same meaning on every command):
   --files             Apply to files inside a directory argument (including
                       files that are not backed up yet)
   --all               Equivalent to --tree --files
-  --changes <number>  Count changes back from the latest (default 1)
+  --changes <number>  Count changes back from the latest (default 1;
+                      'log' without it asks, defaulting to all changes —
+                      use --auto to log everything without asking,
+                      --show log only reports how many would be shown)
   --from <branch@change>  Select the source branch and/or change
 """
 
@@ -235,14 +238,9 @@ function create_repository(root, name; nested_in::Union{Nothing,Repo} = nothing)
         atomic_write_toml(joinpath(root, ".ebb", "config.toml"), Dict{String,Any}(
             "id" => id, "name" => name, "format_version" => FORMAT_VERSION,
             "store" => rel_store, "root_id" => nested_in.id))
-        # Register in the root repository's config.
-        cfgpath = joinpath(nested_in.store, "config.toml")
-        cfg = read_toml_file(cfgpath)
-        repos = get(cfg, "repos", Any[])
-        push!(repos, Dict{String,Any}("id" => id, "name" => name,
-                                      "path" => replace(relpath(root, nested_in.root), "\\" => "/")))
-        cfg["repos"] = repos
-        atomic_write_toml(cfgpath, cfg)
+        # No registry is kept in the root config: commands discover nested
+        # repositories by scanning, and the indirection configs are the
+        # authority (a stored registry could only go stale on renames).
         return Repo(root, store_dir, id, name)
     end
 end
@@ -364,15 +362,33 @@ function write_current(repo::Repo, head, depth, entries)
     return nothing
 end
 
-function current_map(repo::Repo, head, depth)
+function current_map(repo::Repo, head, depth; write_cache = true)
     cpath = store_path(repo, "current.toml")
     if isfile(cpath)
-        d = read_toml_file(cpath)
-        if getstr(d, "head", "") == head
-            return entries_map(parse_entries(get(d, "entries", Any[])))
+        try
+            d = read_toml_file(cpath)
+            if getstr(d, "head", "") == head
+                return entries_map(parse_entries(get(d, "entries", Any[])))
+            end
+        catch
+            # Damaged cache: fall through and rebuild from the snapshot.
         end
     end
-    return entries_map(snapshot_of(repo, head))
+    entries = snapshot_of(repo, head)
+    if write_cache
+        try
+            write_current(repo, head, depth, entries)
+        catch
+            # The cache is derived; failure to rewrite it must not lose the snapshot data.
+        end
+    end
+    return entries_map(entries)
+end
+
+function snapshot_map_at(repo::Repo, hash; write_cache = true)
+    head, depth = load_head(repo)
+    return hash == head ? current_map(repo, head, depth; write_cache = write_cache) :
+           entries_map(snapshot_of(repo, hash))
 end
 
 # Path index: derived, stamped with the head hash; rebuilt from the chain
@@ -607,11 +623,12 @@ function prompt_line(in_io, out_io, prompt)
     return strip(readline(in_io))
 end
 
-parent_snapshot_map(repo) = entries_map(snapshot_of(repo, load_head(repo)[1]))
+parent_snapshot_map(repo; write_cache = true) =
+    snapshot_map_at(repo, load_head(repo)[1]; write_cache = write_cache)
 
 # ---------------------------------------------------------------- touch
 
-function expand_touch(root, opts, tracked_keys, initial_repo::Bool)
+function expand_touch(root, opts, tracked_keys)
     files = String[]
     boundaries = String[]
     errors = String[]
@@ -637,10 +654,10 @@ function expand_touch(root, opts, tracked_keys, initial_repo::Bool)
             end
             found, found_boundaries = walk_files(root, ap, recursive, root)
             append!(boundaries, found_boundaries)
-            # A directory argument affects backed-up files by default; --files
-            # includes everything; when creating a repository just now, a
-            # plain directory touch backs up the files directly inside it.
-            include_all = opts.files || opts.all || initial_repo && !recursive
+            # A directory argument only affects already-backed-up files by
+            # default (strictly, also in a brand-new repository); --files
+            # includes everything in scope.
+            include_all = opts.files || opts.all
             for f in found
                 rel = rel_or_error(f, root)
                 if include_all || (rel in tracked_keys) || any(k -> k == rel, tracked_keys)
@@ -664,10 +681,32 @@ function auto_description(paths)
     end
 end
 
+function prompted_new_repo(root, opts, in_io, out_io)
+    default_name = basename(root) == "" ? "repository" : basename(root)
+    name = default_name
+    if !opts.auto
+        answer = prompt_line(in_io, out_io,
+                             "No repository found. Name for new repository [$default_name]: ")
+        !isempty(answer) && (name = answer)
+    end
+    return create_repository(root, name)
+end
+
+function nothing_to_back_up_message(opts)
+    if any(arg -> isdir(absnorm(arg)), opts.args)
+        return "Nothing to back up. A directory only affects already-backed-up files " *
+               "unless --files or --all is given."
+    end
+    return "Nothing to back up."
+end
+
 function cmd_touch(opts, in_io, out_io, err_io)
     warn_common(opts, err_io)
     if opts.changes !== nothing
         println(err_io, "warning: --changes has no effect on 'touch'; ignoring it.")
+    end
+    if opts.from_branch !== nothing || opts.from_change !== nothing
+        println(err_io, "warning: --from has no effect on 'touch'; ignoring it.")
     end
     isempty(opts.args) && throw(UsageError("'ebb touch' needs at least one file."))
     cwd = pwd()
@@ -679,9 +718,9 @@ function cmd_touch(opts, in_io, out_io, err_io)
                                       "Run 'ebb touch <file>' without --opt-out to create one."))
         tracked_keys = Set{String}()
     else
-        tracked_keys = Set(keys(parent_snapshot_map(repo)))
+        tracked_keys = Set(keys(parent_snapshot_map(repo; write_cache = !opts.show)))
     end
-    files, boundaries, errors = expand_touch(root, opts, tracked_keys, initial)
+    files, boundaries, errors = expand_touch(root, opts, tracked_keys)
     report_boundaries(out_io, boundaries, root)
     if !isempty(errors)
         for e in errors
@@ -690,11 +729,21 @@ function cmd_touch(opts, in_io, out_io, err_io)
         return 1
     end
     if isempty(files)
-        println(out_io, "Nothing to back up.")
+        if opts.show
+            initial && println(out_io, "Would create a repository at $root.")
+            println(out_io, nothing_to_back_up_message(opts))
+            return 0
+        end
+        if initial
+            repo = prompted_new_repo(root, opts, in_io, out_io)
+            println(out_io, "Created repository '$(repo.name)'.")
+        end
+        println(out_io, nothing_to_back_up_message(opts))
         return 0
     end
 
-    parent_map = initial ? Dict{String,Entry}() : parent_snapshot_map(repo)
+    parent_map = initial ? Dict{String,Entry}() :
+                 parent_snapshot_map(repo; write_cache = !opts.show)
     new_map = copy(parent_map)
     sources = Dict{String,String}()
     for f in files
@@ -761,14 +810,7 @@ function cmd_touch(opts, in_io, out_io, err_io)
     end
 
     if initial
-        default_name = basename(root) == "" ? "repository" : basename(root)
-        name = default_name
-        if !opts.auto
-            answer = prompt_line(in_io, out_io,
-                                 "No repository found. Name for new repository [$default_name]: ")
-            !isempty(answer) && (name = answer)
-        end
-        repo = create_repository(root, name)
+        repo = prompted_new_repo(root, opts, in_io, out_io)
     end
 
     # Write blobs for new/changed entries.
@@ -830,12 +872,13 @@ end
 function cmd_ls(opts, in_io, out_io, err_io)
     warn_common(opts, err_io)
     opts.optout && println(err_io, "warning: --opt-out has no effect on 'ls'; ignoring it.")
+    opts.auto && println(err_io, "warning: --auto has no effect on 'ls'; ignoring it.")
     repo = require_repo()
     start_hash, _ = resolve_start(repo, opts)
     if opts.changes !== nothing
         start_hash = step_back(repo, start_hash, opts.changes - 1)
     end
-    source = entries_map(snapshot_of(repo, start_hash))
+    source = snapshot_map_at(repo, start_hash; write_cache = !opts.show)
     targets = isempty(opts.args) ? ["."] : opts.args
     recursive = opts.tree || opts.all
     lines = String[]
@@ -892,7 +935,7 @@ function cmd_restore(opts, in_io, out_io, err_io)
     opts.optout && println(err_io, "warning: --opt-out has no effect on 'restore'; ignoring it.")
     repo = require_repo()
     head_hash, _ = load_head(repo)
-    head_map = entries_map(snapshot_of(repo, head_hash))
+    head_map = snapshot_map_at(repo, head_hash; write_cache = !opts.show)
     recursive = opts.tree || opts.all
     widen_delete = opts.files || opts.all
     targets = isempty(opts.args) ? ["."] : opts.args
@@ -1055,6 +1098,9 @@ end
 function cmd_log(opts, in_io, out_io, err_io)
     warn_common(opts, err_io)
     opts.optout && println(err_io, "warning: --opt-out has no effect on 'log'; ignoring it.")
+    if opts.tree || opts.files || opts.all
+        println(err_io, "warning: --tree/--files/--all have no effect on 'log'; ignoring them.")
+    end
     repo = require_repo()
     start_hash, start_depth = resolve_start(repo, opts)
     target_rels = String[]
@@ -1065,23 +1111,45 @@ function cmd_log(opts, in_io, out_io, err_io)
     matches_target(rel) = isempty(target_rels) ||
         any(t -> rel == t || startswith(rel, t * "/"), target_rels)
 
-    shown = 0
+    # How many matching changes to show: --changes limits; otherwise
+    # --auto (the non-interactive path) shows everything, --show only
+    # counts, and a plain interactive log asks first (default: all).
+    limit = opts.changes
+    if limit === nothing && !opts.auto && !opts.show
+        answer = prompt_line(in_io, out_io, "Show all changes, or how many? [all]: ")
+        if isempty(answer) || lowercase(answer) == "all"
+            limit = nothing
+        else
+            n = tryparse(Int, answer)
+            (n === nothing || n < 1) &&
+                throw(EbbError("Please answer 'all' or a positive number."))
+            limit = n
+        end
+    end
+
+    matches = Tuple{Int,String,String,String}[]
     depth = start_depth
     h = start_hash
     while h != GENESIS && h != ""
         touched = touched_of(repo, h)
         if any(matches_target, touched)
             d = read_toml_file(store_path(repo, "changes", h * ".toml"))
-            println(out_io, "$depth $(h[1:12]) $(getstr(d, "timestamp")) $(getstr(d, "description"))")
-            shown += 1
-            if opts.changes !== nothing && shown >= opts.changes
-                break
-            end
+            push!(matches, (depth, h, getstr(d, "timestamp"), getstr(d, "description")))
         end
         h = parent_of(repo, h)
         depth -= 1
     end
-    shown == 0 && println(out_io, "No changes recorded.")
+
+    if opts.show
+        would_show = limit === nothing ? length(matches) : min(length(matches), limit)
+        println(out_io, "Would display $would_show change(s).")
+        return 0
+    end
+    shown = limit === nothing ? matches : matches[1:min(length(matches), limit)]
+    isempty(shown) && println(out_io, "No changes recorded.")
+    for (num, hash, ts, desc) in shown
+        println(out_io, "$num $(hash[1:12]) $ts $desc")
+    end
     return 0
 end
 

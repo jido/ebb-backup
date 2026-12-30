@@ -1,6 +1,7 @@
 # Ebb backup tool
 
 The `ebb` project aims to provide tools to backup file revisions in a local repository that can be replicated to safe location.
+It is designed to be predictable and usable without prior version management experience.
 
 ## Commands
 
@@ -9,7 +10,7 @@ ebb touch <file...>
 ```
 
 Update the specified file(s) in current repository.
-If the repository does not exist, prompts for a repository name.
+If the repository does not exist, prompts for a repository name. The default is the name of the folder from which the command is run.
 If the file is not backed up yet, the file is added to the repository.
 
 When the argument is a directory, this command only affects files which are already backed up.
@@ -111,8 +112,10 @@ The command also accepts a search pattern to find an older change description fo
 ebb log
 ```
 
-Display the history of changes.
+Display the history of changes. 
 The command also accepts file paths to display the history of specific files or directories.
+
+If no changes number is specified, prompts the user. The default option is to deplay all changes.
 
 *
 
@@ -235,6 +238,10 @@ Set the number of changes the command applies back to. Default is one.
 
 When the command is applied to a path, only counts changes which involve that path.
 The `ebb log` command is used to display a history of changes for specific paths.
+As an exception, `ebb log` without this flag asks whether to show all changes
+(the default) or just a few; `--auto` logs everything without asking, which is
+the way to use it non-interactively, and `--show log` only reports how many
+changes would be displayed.
 
 *
 

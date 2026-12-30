@@ -1,4 +1,5 @@
 using Test
+using TOML
 pushfirst!(LOAD_PATH, normpath(joinpath(@__DIR__, "..")))
 using Ebb
 
@@ -55,7 +56,7 @@ end
         @test read(joinpath(dir, "a.txt"), String) == "three\n"
 
         # log shows absolute numbers, newest first.
-        code, out, _ = run_ebb(dir, ["log"])
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
         @test code == 0
         lines = split(strip(out), "\n")
         @test length(lines) == 4
@@ -66,7 +67,7 @@ end
         write(joinpath(dir, "a.txt"), "four\n")
         code, out, _ = run_ebb(dir, ["--show", "touch", "a.txt"])
         @test occursin("Would create change 5", out)
-        code, out, _ = run_ebb(dir, ["log"])
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
         @test length(split(strip(out), "\n")) == 4
         code, out, _ = run_ebb(dir, ["ls", "a.txt"])
         @test occursin("changed since backup", out)
@@ -83,7 +84,7 @@ end
         # Touching an unchanged file creates no new change.
         code, out, _ = run_ebb(dir, ["touch", "renamed.txt"])
         @test occursin("Already backed up", out)
-        code, out, _ = run_ebb(dir, ["log"])
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
         @test length(split(strip(out), "\n")) == 6
     end
 
@@ -121,5 +122,94 @@ end
 
         code, _, err = run_ebb(dir, ["--opt-out", "touch", "missing.txt"])
         @test code == 1
+    end
+
+    # Fix-build pinning: strict initial touch, log prompt/show/auto,
+    # current.toml repair, inapplicable-flag warnings.
+    mktempdir() do dir
+        write(joinpath(dir, "a.txt"), "one\n")
+        write(joinpath(dir, "b.txt"), "bee\n")
+
+        # Strict uniform rule: plain `touch .` in a fresh folder creates
+        # the repository and backs up nothing.
+        code, out, _ = run_ebb(dir, ["--auto", "touch", "."])
+        @test code == 0
+        @test occursin("Created repository", out)
+        @test occursin("Nothing to back up", out)
+        @test isfile(joinpath(dir, ".ebb", "config.toml"))
+        # The repository name defaults to the folder name at creation.
+        cfg = TOML.parsefile(joinpath(dir, ".ebb", "config.toml"))
+        @test cfg["name"] == basename(dir)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test occursin("No changes recorded", out)
+        code, out, _ = run_ebb(dir, ["ls", "a.txt"])
+        @test occursin("not backed up", out)
+
+        # --all touch . bootstraps everything (change 1), then two more changes.
+        code, out, _ = run_ebb(dir, ["--all", "touch", "."])
+        @test occursin("change 1", out)
+        write(joinpath(dir, "a.txt"), "two\n")
+        run_ebb(dir, ["touch", "a.txt"])
+        write(joinpath(dir, "b.txt"), "bee2\n")
+        run_ebb(dir, ["touch", "b.txt"])
+
+        # Bare log prompts: a number limits, empty/EOF shows all.
+        code, out, _ = run_ebb(dir, ["log"]; input = "2\n")
+        @test code == 0
+        @test occursin("Show all changes, or how many?", out)
+        # Prompt shares the first output line (no newline after it): 2 shown changes.
+        @test length(split(strip(out), "\n")) == 2
+        code, out, _ = run_ebb(dir, ["log"]; input = "")
+        @test length(split(strip(out), "\n")) == 3
+        code, _, err = run_ebb(dir, ["log"]; input = "bogus\n")
+        @test code == 1
+        @test occursin("Please answer 'all'", err)
+
+        # --show log reports the count only; --auto logs all without asking.
+        code, out, _ = run_ebb(dir, ["--show", "log"])
+        @test occursin("Would display 3 change(s).", out)
+        @test !occursin("Backup:", out)
+        code, out, _ = run_ebb(dir, ["--show", "--changes", "2", "log"])
+        @test occursin("Would display 2 change(s).", out)
+        code, out, _ = run_ebb(dir, ["--auto", "log"])
+        @test !occursin("Show all changes", out)
+        @test length(split(strip(out), "\n")) == 3
+
+        # Deleted or damaged current.toml is rebuilt; ls stays correct.
+        rm(joinpath(dir, ".ebb", "current.toml"))
+        code, out, _ = run_ebb(dir, ["ls", "a.txt"])
+        @test occursin("backed up", out)
+        @test isfile(joinpath(dir, ".ebb", "current.toml"))
+        write(joinpath(dir, ".ebb", "current.toml"), "this is = [not toml")
+        code, out, _ = run_ebb(dir, ["ls", "a.txt"])
+        @test occursin("backed up", out)
+
+        # Inapplicable flags warn instead of being silently ignored.
+        write(joinpath(dir, "a.txt"), "three\n")
+        code, out, err = run_ebb(dir, ["--from", "main@1", "touch", "a.txt"])
+        @test code == 0
+        @test occursin("--from has no effect on 'touch'", err)
+        code, out, err = run_ebb(dir, ["--tree", "--auto", "log"])
+        @test occursin("no effect on 'log'", err)
+    end
+
+    # Restore scope: untracked files survive a default restore and are
+    # deleted only when the scope is widened with --all.
+    mktempdir() do dir
+        write(joinpath(dir, "tracked.txt"), "v1\n")
+        run_ebb(dir, ["--auto", "touch", "tracked.txt"])
+        write(joinpath(dir, "tracked.txt"), "v2\n")
+        run_ebb(dir, ["touch", "tracked.txt"])
+        write(joinpath(dir, "loose.txt"), "loose\n")
+        write(joinpath(dir, "tracked.txt"), "dirty\n")
+
+        code, _, _ = run_ebb(dir, ["--auto", "restore", "."])
+        @test code == 0
+        @test read(joinpath(dir, "tracked.txt"), String) == "v2\n"
+        @test isfile(joinpath(dir, "loose.txt"))
+
+        code, _, _ = run_ebb(dir, ["--auto", "--all", "restore", "."])
+        @test code == 0
+        @test !isfile(joinpath(dir, "loose.txt"))
     end
 end
